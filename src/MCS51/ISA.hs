@@ -8,6 +8,7 @@ module MCS51.ISA
     , module MCS51.ISA.Branch
     , mcs51IrqBody
     , mcs51ISA
+    , mcs51Chip
     ) where
 
 import Prelude hiding (Word)
@@ -31,14 +32,22 @@ mcs51IrqBody :: (MCS51 m, MonadIRQ m, HdlType (IrqAddr m)) => m ()
 mcs51IrqBody = do
     irqGate (readFlag mcsIEA)
     pcR  <- cpu mcsPC
-    spR  <- cpu mcsSP
     pc   <- readReg pcR
     eight <- litC 8
-    lo   <- resizeBits pc              -- Unsigned 16 → Unsigned 8
-    push spR lo
-    let hiRaw = shiftR pc eight
-    hi   <- resizeBits hiRaw           -- Unsigned 16 → Unsigned 8
-    push spR hi
+    -- 8051 stack grows UP: push PCL then PCH to SP+1, SP+2, then SP += 2.  The
+    -- generic 'push' is a /decrementing/ stack (AVR), and calling it twice in one
+    -- body collides (SP is not seen updated between the two), so — like LCALL —
+    -- compute the two addresses explicitly and write SP once.  This is what lets
+    -- RETI recover the interrupted PC.
+    sp0  <- readField mcsSP
+    one  <- litC 1
+    let sp1 = sp0 + one
+    lo   <- resizeBits pc              -- Unsigned 16 → Unsigned 8 (PCL)
+    writeMem sp1 lo
+    hi   <- resizeBits (shiftR pc eight)   -- PCH
+    let sp2 = sp1 + one
+    writeMem sp2 hi
+    writeField mcsSP sp2
     vec   <- irqVector
     vecPC <- resizeBits vec             -- Unsigned (IrqAddrW m) → Unsigned 16
     writeReg pcR vecPC
@@ -90,3 +99,9 @@ mcs51ISA = defineISA ISADef
         , retDef, retiDef
         ]
     }
+
+-- | The MCS-51 \"chip\": storage core ('mcs51CPUDef') + ISA ('mcs51ISA') bundled,
+-- widths pinned (8-bit word, 8-bit data address, 8-bit code words, 16-bit code
+-- address).  Hand this to 'createHarvardCPU'.
+mcs51Chip :: Chip Mcs51Core MCS51ALU 8 8 8 16
+mcs51Chip = Chip mcs51CPUDef mcs51ISA

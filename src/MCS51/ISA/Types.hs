@@ -8,6 +8,7 @@ module MCS51.ISA.Types
     , Psw(..)
     , Ie(..)
     , Mcs51State(..)
+    , Mcs51Core(..)
     , mcs51CPUDef
     , MCS51
     , mcs51FlagAt
@@ -116,6 +117,29 @@ data Mcs51State = Mcs51State
 
 instance HdlType Mcs51State where
     type Width Mcs51State = GWidth (Rep Mcs51State)
+    toBits   = genericToBits
+    fromBits = genericFromBits
+
+-- | The raw storage /core/ the synthesiser clocks as one register (the two-type
+-- reframe: this pure 'HdlType' record is the state; 'MCS51ALU' is the lens/alias
+-- view the ISA interacts with).  One @core\<NAME\>@ field per scalar SFR — the
+-- name maps to the schema register (@\"A\"@ → @coreA@, drop the @core@ prefix);
+-- status registers (PSW, IE) are plain bytes, their flags are bit-slices.  No
+-- register file: R0–R7 live in IRAM (data memory), not the core.  Width = 80.
+data Mcs51Core = Mcs51Core
+    { coreA   :: Unsigned 8
+    , coreB   :: Unsigned 8
+    , coreSP  :: Unsigned 8
+    , coreDPL :: Unsigned 8
+    , coreDPH :: Unsigned 8
+    , coreIP  :: Unsigned 8
+    , corePC  :: Unsigned 16
+    , corePSW :: Unsigned 8
+    , coreIE  :: Unsigned 8
+    } deriving Generic
+
+instance HdlType Mcs51Core where
+    type Width Mcs51Core = GWidth (Rep Mcs51Core)
     toBits   = genericToBits
     fromBits = genericFromBits
 
