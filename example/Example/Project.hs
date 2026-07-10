@@ -1,145 +1,69 @@
--- @createDomain@ generates orphan-instance warnings; suppress them.
-{-# OPTIONS_GHC -Wno-orphans #-}
-
-module Example.Project where
-
-import Clash.Prelude
-import MCS51.Core       (MCS51Addr, MCS51Word)
-import MCS51.CPU        (mcs51Core)
-import MCS51.Periph     (interruptArbiter, gpioUnit)
-import MCS51.TH         (loadBin8)
-
--- ---------------------------------------------------------------------------
--- Clock domain
--- ---------------------------------------------------------------------------
-
-createDomain vSystem{vName="Dom10MHz", vPeriod=hzToPeriod 10e6}
-
--- ---------------------------------------------------------------------------
--- Program ROM
--- ---------------------------------------------------------------------------
-
--- | MCS-51 code ROM loaded at compile time from the assembled binary.
---   The ROM is byte-addressed; each element is one 8-bit fetch word.
-testProgram :: Vec 256 MCS51Word
-testProgram = $(loadBin8 "example/Example/program.bin")
-
--- ---------------------------------------------------------------------------
--- Memory map
--- ---------------------------------------------------------------------------
-
--- GPIO Port A: PIN=0xFF10, DDR=0xFF11, PORT=0xFF12
--- These are in the XRAM space (accessed via MOVX).
-gpioABase :: MCS51Addr
-gpioABase = 0xFF10
-
--- XRAM: 2 KB at 0x0000-0x07FF
-xramBase :: MCS51Addr
-xramBase = 0x0000
-
-xramWords :: Int
-xramWords = 2048
-
-inGPIO_A :: MCS51Addr -> Bool
-inGPIO_A a = a >= gpioABase && a < gpioABase + 3
-
-inXRAM :: MCS51Addr -> Bool
-inXRAM a = a >= xramBase && a < xramBase + fromIntegral xramWords
-
--- ---------------------------------------------------------------------------
--- Periodic timer: fires one cycle pulse every 2^n clock cycles
--- ---------------------------------------------------------------------------
-
--- | Free-running counter that asserts True for one cycle each time it wraps.
---   Period = 2^n clock cycles.  Used as the interrupt source for the example.
-periodicTimer :: forall dom n . (HiddenClockResetEnable dom, KnownNat n)
-              => SNat n -> Signal dom Bool
-periodicTimer SNat = fmap (== maxBound) cnt
-  where
-    cnt :: Signal dom (Unsigned n)
-    cnt = register 0 (fmap (+1) cnt)
-
--- ---------------------------------------------------------------------------
--- SoC
--- ---------------------------------------------------------------------------
-
--- | Full SoC wiring.
+-- | MCS-51 SoC example — ported to the ISACLE SystemDSL / CLI.
 --
---   Returns @(portOut, ddrOut)@ for GPIO Port A:
+-- The whole SoC is built inline and handed to 'systemMain', which parses argv
+-- and generates the artifacts (VHDL + memory map + C header + linker + the
+-- reloadable @.mem@/@.coe@ bank files).  Run it:
 --
---     portOut - the PORT latch; connect to the O pin of each IOBUF.
---     ddrOut  - data-direction register.  A '1' bit means OUTPUT.
-soc :: forall dom . HiddenClockResetEnable dom
-    => Signal dom MCS51Word                          -- GPIO A physical pin inputs
-    -> (Signal dom MCS51Word, Signal dom MCS51Word)  -- (PORT latch, DDR / OE)
-soc gpioIn = (portOut, ddrOut)
-  where
-    -- ── Interrupt controller ─────────────────────────────────────────────────
-    -- Timer fires every 32 cycles (SNat @5 → period = 2^5).
-    -- The CPU gates acceptance on IE.EA internally.
-    timerReq = periodicTimer (SNat @5)
-    irqVec   = interruptArbiter ((timerReq, 0x0003) :> Nil) (pure True)
+-- > cabal build all
+-- > cabal exec runghc example/Example/Project.hs -- --out build/mcs51_soc
+-- >   # or, once the executable is built:
+-- > cabal run mcs51-soc-synth -- --out build/mcs51_soc
+--
+-- The 8051 program is loaded from the assembled binary at generation time via
+-- 'loadFileBytes' (a deferred read the interpreter resolves) → 'romFromBytes'.
+--
+-- Memory map — note the ISACLE MCS-51 core models an __8-bit data address
+-- space__ (@addrW = 8@ in 'mcs51Chip'), so peripherals live in the 8-bit direct
+-- data space rather than the original Clash demo's 16-bit MOVX/XRAM window
+-- (GPIO was at 0xFF10 there):
+--
+--   Data bus (8-bit addresses):
+--     0x00 – 0x7F   128-byte data RAM
+--     0x80 – 0x82   Timer  (register-mapped; overflow drives the interrupt)
+--     0x90 – 0x92   GPIO Port A (PIN / DDR / PORT)
+--   Code bus (16-bit addresses):
+--     0x0000 …      256-byte code ROM (byte-addressed, one 8-bit fetch/word)
+--   Interrupt vector (code address):
+--     0x0003        INT0 — timer overflow (latched by 'createIrq')
+{-# LANGUAGE DataKinds           #-}
+{-# LANGUAGE TypeApplications    #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE FlexibleContexts    #-}
+module Main where
 
-    -- ── CPU ──────────────────────────────────────────────────────────────────
-    (codeAddr, rdAddr, wr) = mcs51Core irqVec codeIn dataIn
+import Isacle.System.CLI
+import Isacle.System.HdlCircuit (TimerPhys(..))
+import MCS51.ISA (mcs51Chip)
 
-    -- ── Code ROM (synchronous, 1-cycle latency via blockRam) ─────────────────
-    codeIn = blockRam testProgram
-                 (toRomIdx <$> codeAddr)
-                 (pure Nothing)
-      where
-        toRomIdx :: Unsigned 16 -> Index 256
-        toRomIdx = fromIntegral
+main :: IO ()
+main = systemMain "mcs51_soc" $ do
+    -- Program image, read from the assembled 8051 binary at generation time.
+    prog <- loadFileBytes "example/Example/program.bin"
 
-    -- ── XRAM (2 KB at 0x0000) ────────────────────────────────────────────────
-    xramRdIdx :: Signal dom (Index 2048)
-    xramRdIdx = fmap rdIdx rdAddr
-      where
-        rdIdx Nothing  = 0
-        rdIdx (Just a) = fromIntegral (if inXRAM a then a - xramBase else 0)
+    -- Top-level inputs: GPIO Port A pin inputs (read back via the PIN register).
+    gpioAIn <- sysInput "gpio_a_in" :: SysDSL (Sig Sys (Unsigned 8))
 
-    xramWr :: Signal dom (Maybe (Index 2048, MCS51Word))
-    xramWr = fmap wrRoute wr
-      where
-        wrRoute Nothing         = Nothing
-        wrRoute (Just (a, v))
-            | inXRAM a          = Just (fromIntegral (a - xramBase), v)
-            | otherwise         = Nothing
+    -- Peripheral tokens.
+    ram0    <- createRam  128 [] "ram0"
+    timer0  <- createTimer "timer0" sigTrue                     -- tick every cycle → overflow
+    gpioA   <- createGpio  "gpio_a" gpioAIn                      -- Port A pin inputs
+    coderom <- createRom  256 (romFromBytes prog :: RomImage (Unsigned 8)) "coderom"
 
-    xramRd = blockRam (replicate (SNat @2048) 0) xramRdIdx xramWr
+    -- Data bus: RAM + timer + GPIO in the 8-bit direct data space.  Attaching a
+    -- peripheral promotes its physical outputs (GPIO PORT/DDR) to top-level ports
+    -- automatically; the timer handle feeds the interrupt controller below.
+    (dataBus, timerOut) <- createBus @SimpleBus "databus" $ do
+        _         <- attachPeripheral 0x00 ram0
+        timerOut' <- attachPeripheral 0x80 timer0
+        _         <- attachPeripheral 0x90 gpioA
+        return timerOut'
 
-    -- ── GPIO Port A ──────────────────────────────────────────────────────────
-    (gpioRd, portOut, ddrOut) = gpioUnit gpioABase gpioIn rdAddr wr
+    -- Code bus: a combinational byte-wide ROM holding the program.
+    (codeBus, ()) <- createBus @SimpleBus "codebus" $ do
+        _ <- attachPeripheral 0x0 coderom
+        return ()
 
-    -- ── Read-data mux ────────────────────────────────────────────────────────
-    lastWasGPIO :: Signal dom Bool
-    lastWasGPIO = register False (maybe False inGPIO_A <$> rdAddr)
-
-    dataIn = mux lastWasGPIO gpioRd xramRd
-
--- ---------------------------------------------------------------------------
--- Synthesis top entity
--- ---------------------------------------------------------------------------
-
-{-# ANN topEntity
-  (Synthesize
-    { t_name   = "mcs51_soc"
-    , t_inputs = [ PortName "clk"
-                 , PortName "rst_n"
-                 , PortName "en"
-                 , PortName "gpio_a_in"
-                 ]
-    , t_output = PortProduct ""
-                     [ PortName "gpio_a_port"
-                     , PortName "gpio_a_ddr"
-                     ]
-    }) #-}
-
-{-# OPAQUE topEntity #-}
-
-topEntity :: Clock Dom10MHz
-          -> Reset Dom10MHz
-          -> Enable Dom10MHz
-          -> Signal Dom10MHz MCS51Word
-          -> (Signal Dom10MHz MCS51Word, Signal Dom10MHz MCS51Word)
-topEntity = exposeClockResetEnable soc
+    -- Timer overflow is the interrupt source; 'createIrq' latches it (held until
+    -- the CPU acknowledges) and vectors the CPU to INT0 at code address 0x0003.
+    irq <- createIrq sigTrue [(timerOvfIrq timerOut, 0x0003)]
+    createHarvardCPU "cpu" mcs51Chip codeBus dataBus irq
