@@ -34,7 +34,7 @@ import System.Process (readProcessWithExitCode)
 import System.IO (hPutStrLn, stderr)
 import GHC.IO.Exception (ExitCode(..))
 
-import Hdl.Types (Sig(..), KnownDom(..), materialize)
+import Hdl.Sig (Sig(..), KnownDom(..), materialize)
 import Hdl.Net (DomId(..), ClockEdge(..), ResetPolarity(..), execDesign, NetM, freshWire, emit, NetNode(..))
 import Hdl.Emit.Vhdl (emitVhdlDesignFiles)
 import Isacle.ISA (runCPUDef, ISADef(..), ISABuild, EncodingInfo(..))
@@ -42,7 +42,7 @@ import Isacle.ISA.CPUDef (CPUSchema(..))
 import Isacle.ISA.Backend.Sim
 import Isacle.ISA.Backend.SynthCPU (synthHarvardCPU', CpuMemIface(..))
 import Isacle.System.SystemDSL
-    ( SysDSL, execSystemDSL, createHarvardCPU, createBus, attachPeripheral
+    ( SysNet, execSystemDSL, createHarvardCPU, createBus, attachPeripheral
     , createRam, createRom, RomImage(..), noIrq, SimpleBus )
 import Isacle.System.Bus (Bus)
 import Hdl.Prim (Unsigned)
@@ -395,16 +395,17 @@ runIrqTest cpuVhd = do
 socProg :: [Integer]
 socProg = [0x75,0xA8,0x55, 0x74,0x42, 0x80,0xFE]
 
-mcs51Soc :: [Integer] -> SysDSL ()
-mcs51Soc prog = do
+-- Portless SoC (no top-level data pins): the top entity takes @()@.
+mcs51Soc :: [Integer] -> () -> SysNet ()
+mcs51Soc prog () = do
     ram0    <- createRam 256 [] "ram0"
     coderom <- createRom 256 (RomImage prog :: RomImage (Unsigned 8)) "coderom"
-    (codeBus, ()) <- createBus @SimpleBus "codebus" $ do
+    (codeBus, ()) <- createBus @_ @SimpleBus "codebus" $ do
         _ <- attachPeripheral 0x0 coderom
         return ()
-    (dataBus, ()) <- (createBus @SimpleBus "databus" $ do
+    (dataBus, ()) <- (createBus @_ @SimpleBus "databus" $ do
         _ <- attachPeripheral 0x0 ram0
-        return ()) :: SysDSL (Bus SimpleBus Sys (Unsigned 32) (Unsigned 8), ())
+        return ()) :: SysNet (Bus SimpleBus Sys (Unsigned 32) (Unsigned 8), ())
     dormant <- noIrq
     createHarvardCPU "cpu" mcs51Chip codeBus dataBus dormant
 
