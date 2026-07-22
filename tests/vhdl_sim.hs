@@ -436,7 +436,9 @@ genSocTB = unlines $
 
 runSocTest :: IO Bool
 runSocTest = do
-    let dir = "build/mcs51_soc"; workdir = "build/ghdl/work_soc"; tb = "build/ghdl/tb_soc.vhd"
+    -- Emit into a test-only dir (not the example's build/mcs51_soc) so the two
+    -- SoCs never mix or clobber each other's files.
+    let dir = "build/soc_test"; workdir = "build/ghdl/work_soc"; tb = "build/ghdl/tb_soc.vhd"
     createDirectoryIfMissing True dir
     createDirectoryIfMissing True workdir
     emitVhdlDesignFiles dir (execSystemDSL "mcs51_soc" (mcs51Soc socProg))
